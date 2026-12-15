@@ -44,7 +44,7 @@ pub(crate) fn initial_pids(ns: u32, pids: &[i32]) -> io::Result<Vec<i32>> {
 
 fn lookup(ns: u32, pids: &[i32]) -> io::Result<Vec<Option<i32>>> {
     let mut loader = EbpfLoader::new();
-    loader.set_global("target_ns", &ns, true);
+    loader.override_global("target_ns", &ns, true);
     let mut bpf = loader
         .load(&OBJECT.0)
         .map_err(|e| fail("load object", &e))?;
