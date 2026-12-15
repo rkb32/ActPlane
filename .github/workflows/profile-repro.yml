@@ -1,0 +1,84 @@
+name: profile-repro
+
+# Throwaway for the fork only. Not part of any PR.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["ci/profile-repro"]
+
+jobs:
+  repro:
+    name: ACTPLANE_HOOK_PROFILE on Ubuntu 5.15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          submodules: "recursive"
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          ls -l /dev/kvm
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libelf1 libelf-dev zlib1g-dev libclang-dev python3-yaml \
+            make git clang llvm pkg-config build-essential \
+            qemu-system-x86 busybox-static zstd kmod pipx
+          pipx install virtme-ng
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build BPF C programs
+        run: make -C bpf
+
+      - name: Build the actplane binary
+        run: |
+          cargo build --locked -p actplane --message-format=json-render-diagnostics \
+            | grep -oE '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4 > bin.path
+          cat bin.path
+          sudo mkdir -p /opt/ap
+          sudo cp "$(cat bin.path)" /opt/ap/actplane
+          sudo chmod 755 /opt/ap/actplane
+
+      - name: Download Ubuntu 5.15.0-208
+        run: |
+          mkdir k
+          b=http://archive.ubuntu.com/ubuntu/pool/main/l/linux
+          for u in "$b/linux-image-unsigned-5.15.0-208-generic_5.15.0-208.218_amd64.deb" "$b/linux-modules-5.15.0-208-generic_5.15.0-208.218_amd64.deb"; do curl -fsSL -O "$u"; done
+          for d in *.deb; do dpkg-deb -x "$d" k; done
+          vmlinuz=$(ls k/boot/vmlinuz-* | head -1)
+          mods=$(find k -maxdepth 4 -type d -regex '.*/modules/[0-9][^/]*' | head -1)
+          ver=$(basename "$mods")
+          sudo cp -r "$mods" /lib/modules/
+          sudo depmod "$ver"
+          echo "VMLINUZ=$PWD/$vmlinuz" >> "$GITHUB_ENV"
+
+      - name: Run with the default profile and with ACTPLANE_HOOK_PROFILE=full
+        run: |
+          sudo tee /opt/ap/guest.sh >/dev/null <<'EOF'
+          uname -r
+          mount -t bpf bpf /sys/fs/bpf || true
+          mount -t securityfs securityfs /sys/kernel/security || true
+          ulimit -l unlimited
+          cd /root
+          printf 'rule r:\n  kill exec "sleep"\n  because "repro"\n' > p.yaml
+          echo "=== default profile"
+          /opt/ap/actplane --policy p.yaml run -- /bin/sleep 2 2>&1 | tail -15
+          echo "DEFAULT_EXIT=${PIPESTATUS[0]}"
+          rm -rf /sys/fs/bpf/actplane* 2>/dev/null
+          echo "=== ACTPLANE_HOOK_PROFILE=full"
+          ACTPLANE_HOOK_PROFILE=full /opt/ap/actplane --policy p.yaml run -- /bin/sleep 2 2>&1 | tail -25
+          echo "FULL_EXIT=${PIPESTATUS[0]}"
+          EOF
+          vng --run "$VMLINUZ" --user root --memory 3G --exec "bash /opt/ap/guest.sh" 2>&1 | tee vng.log | tail -80

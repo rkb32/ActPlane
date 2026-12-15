@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches-ignore: ["ci/kernel-diag"]
+    branches-ignore: ["ci/kernel-diag", "ci/profile-repro"]
   pull_request:
     branches: ["master", "main"]
   workflow_dispatch:
