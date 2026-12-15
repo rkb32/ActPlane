@@ -45,7 +45,9 @@ pub(crate) fn initial_pids(ns: u32, pids: &[i32]) -> io::Result<Vec<i32>> {
 fn lookup(ns: u32, pids: &[i32]) -> io::Result<Vec<Option<i32>>> {
     let mut loader = EbpfLoader::new();
     loader.set_global("target_ns", &ns, true);
-    let mut bpf = loader.load(&OBJECT.0).map_err(|e| fail("load object", &e))?;
+    let mut bpf = loader
+        .load(&OBJECT.0)
+        .map_err(|e| fail("load object", &e))?;
     let btf = Btf::from_sys_fs().map_err(|e| fail("read kernel BTF", &e))?;
     let program: &mut Iter = bpf
         .program_mut("dump_pids")
@@ -66,6 +68,10 @@ fn lookup(ns: u32, pids: &[i32]) -> io::Result<Vec<Option<i32>>> {
     let map: HashMap<_, u32, i32> = HashMap::try_from(map).map_err(|e| fail("map type", &e))?;
     Ok(pids
         .iter()
-        .map(|&pid| u32::try_from(pid).ok().and_then(|key| map.get(&key, 0).ok()))
+        .map(|&pid| {
+            u32::try_from(pid)
+                .ok()
+                .and_then(|key| map.get(&key, 0).ok())
+        })
         .collect())
 }
