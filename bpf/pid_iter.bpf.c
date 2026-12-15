@@ -4,9 +4,15 @@
  * 5.10-6.0 engine (which keys its maps by initial-namespace pids).
  *
  * A runtime inside a child namespace (WSL2, containers) only knows its own
- * namespace's pids. The iterator prints one row per process:
+ * namespace's pids. Walking the tasks as that runtime, the iterator records
+ * one entry per process of the namespace `target_ns`:
  *
- *   <initial-ns pid> <pid at the reader's namespace level> <ns inode>
+ *   pids[<pid at the reader's namespace level>] = <initial-ns pid>
+ *
+ * Results go to a map, not to the iterator's seq_file. Some kernel builds
+ * (for example Ubuntu mainline 6.0.19) carry hundreds of duplicate
+ * `struct seq_file` entries in their BTF, and bpf_seq_printf() then rejects
+ * the program. The map needs no seq_file at all.
  */
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
@@ -15,18 +21,29 @@
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
+/* nsfs inode of the reader's PID namespace; set by userspace before load. */
+const volatile __u32 target_ns = 0;
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 32768);
+	__type(key, __u32);
+	__type(value, __s32);
+} pids SEC(".maps");
+
 SEC("iter/task")
 int dump_pids(struct bpf_iter__task *ctx)
 {
-	struct seq_file *seq = ctx->meta->seq;
 	struct task_struct *task = ctx->task;
 	struct task_struct *reader;
 	struct upid up = {};
 	struct pid *pid;
 	unsigned int level;
 	unsigned long off;
+	__u32 local;
+	__s32 kernel;
 
-	/* One row per process: skip non-leader threads. */
+	/* One entry per process: skip non-leader threads. */
 	if (!task || task->pid != task->tgid)
 		return 0;
 
@@ -42,7 +59,12 @@ int dump_pids(struct bpf_iter__task *ctx)
 	if (bpf_probe_read_kernel(&up, sizeof(up), (void *)pid + off))
 		return 0;
 
-	BPF_SEQ_PRINTF(seq, "%d %d %u\n", task->tgid, up.nr,
-		       BPF_CORE_READ(up.ns, ns.inum));
+	/* Drop processes of sibling namespaces that reuse the same number. */
+	if (BPF_CORE_READ(up.ns, ns.inum) != target_ns)
+		return 0;
+
+	local = up.nr;
+	kernel = task->tgid;
+	bpf_map_update_elem(&pids, &local, &kernel, BPF_ANY);
 	return 0;
 }
