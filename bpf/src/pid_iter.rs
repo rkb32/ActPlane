@@ -6,11 +6,11 @@
 //! first. The 6.1+ engine translates in the kernel (`pidns.bpf.h`) and never
 //! reaches this code.
 
-use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io;
 
+use aya::maps::HashMap;
 use aya::programs::Iter;
-use aya::{Btf, Ebpf};
+use aya::{Btf, EbpfLoader};
 
 #[repr(align(8))]
 struct Aligned<T: ?Sized>(T);
@@ -28,8 +28,7 @@ fn fail(what: &str, e: &dyn std::fmt::Display) -> io::Error {
 /// following any process: no cache is needed and the pid cannot be reused
 /// in between.
 pub(crate) fn initial_pids(ns: u32, pids: &[i32]) -> io::Result<Vec<i32>> {
-    let rows = read_rows()?;
-    let found = map_pids(rows, ns, pids)?;
+    let found = lookup(ns, pids)?;
     pids.iter()
         .zip(found)
         .map(|(&pid, kernel)| {
@@ -43,8 +42,10 @@ pub(crate) fn initial_pids(ns: u32, pids: &[i32]) -> io::Result<Vec<i32>> {
         .collect()
 }
 
-fn read_rows() -> io::Result<BufReader<File>> {
-    let mut bpf = Ebpf::load(&OBJECT.0).map_err(|e| fail("load object", &e))?;
+fn lookup(ns: u32, pids: &[i32]) -> io::Result<Vec<Option<i32>>> {
+    let mut loader = EbpfLoader::new();
+    loader.set_global("target_ns", &ns, true);
+    let mut bpf = loader.load(&OBJECT.0).map_err(|e| fail("load object", &e))?;
     let btf = Btf::from_sys_fs().map_err(|e| fail("read kernel BTF", &e))?;
     let program: &mut Iter = bpf
         .program_mut("dump_pids")
@@ -54,43 +55,17 @@ fn read_rows() -> io::Result<BufReader<File>> {
     program.load("task", &btf).map_err(|e| fail("load", &e))?;
     let id = program.attach().map_err(|e| fail("attach", &e))?;
     let link = program.take_link(id).map_err(|e| fail("link", &e))?;
-    // Opening the iterator walks the tasks as the opener, whose namespace level
-    // decides which pid column is printed.
-    let file = link.into_file().map_err(|e| fail("open", &e))?;
-    Ok(BufReader::new(file))
-}
+    // Reading the iterator walks the tasks as the reader, whose namespace level
+    // decides which pid is recorded. It prints nothing; the walk fills the map.
+    let mut file = link.into_file().map_err(|e| fail("open", &e))?;
+    io::copy(&mut file, &mut io::sink())?;
 
-/// Rows are `<kernel pid> <pid at the reader's level> <ns inode>`. The inode
-/// check drops processes of sibling namespaces that reuse the same number.
-fn map_pids(rows: impl BufRead, ns: u32, pids: &[i32]) -> io::Result<Vec<Option<i32>>> {
-    let mut out = vec![None; pids.len()];
-    for row in rows.lines() {
-        let row = row?;
-        let mut fields = row.split_ascii_whitespace();
-        let kernel = fields.next().and_then(|f| f.parse::<i32>().ok());
-        let local = fields.next().and_then(|f| f.parse::<i32>().ok());
-        let inode = fields.next().and_then(|f| f.parse::<u32>().ok());
-        if let (Some(kernel), Some(local), Some(inode)) = (kernel, local, inode) {
-            if inode == ns {
-                for (slot, &pid) in out.iter_mut().zip(pids) {
-                    if pid == local {
-                        *slot = Some(kernel);
-                    }
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::map_pids;
-
-    #[test]
-    fn matches_pid_and_namespace() {
-        let rows = b"900 5 111\n2553 5 222\n2554 6 222\n" as &[u8];
-        let found = map_pids(rows, 222, &[5, 6, 7]).unwrap();
-        assert_eq!(found, [Some(2553), Some(2554), None]);
-    }
+    let map = bpf
+        .map("pids")
+        .ok_or_else(|| io::Error::other("pid iterator: map missing"))?;
+    let map: HashMap<_, u32, i32> = HashMap::try_from(map).map_err(|e| fail("map type", &e))?;
+    Ok(pids
+        .iter()
+        .map(|&pid| u32::try_from(pid).ok().and_then(|key| map.get(&key, 0).ok()))
+        .collect())
 }
