@@ -23,14 +23,17 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 bpftool busybox-static zstd kmod python3-pip pipx
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 linux-tools-generic busybox-static zstd kmod python3-pip pipx
           pipx install virtme-ng
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          bt=$(ls /usr/lib/linux-tools/*/bpftool | head -1)
+          echo "BPFTOOL=$bt" >> "$GITHUB_ENV"
+          echo "bpftool at $bt"
 
       - name: Host baseline
         run: |
           uname -r
-          echo "host seq_file BTF types: $(sudo bpftool btf dump file /sys/kernel/btf/vmlinux format raw | grep -c "STRUCT 'seq_file'")"
+          echo "host seq_file BTF types: $(sudo "$BPFTOOL" btf dump file /sys/kernel/btf/vmlinux format raw | grep -c "STRUCT 'seq_file'")"
 
       - name: Download 6.0.19 image and modules
         run: |
@@ -52,8 +55,9 @@ jobs:
 
       - name: Boot 6.0.19 and inspect BTF
         run: |
-          vng --run "k/boot/vmlinuz-$ver" --user root --memory 2G --exec '
+          export BPFTOOL
+          vng --run "k/boot/vmlinuz-$ver" --user root --memory 2G --exec "
             uname -r
-            echo "guest seq_file BTF types: $(bpftool btf dump file /sys/kernel/btf/vmlinux format raw | grep -c "STRUCT .seq_file.")"
-            bpftool btf dump file /sys/kernel/btf/vmlinux format raw | grep "STRUCT .seq_file." | head -5
-          ' 2>&1 | tail -30
+            echo \"guest seq_file BTF types: \$($BPFTOOL btf dump file /sys/kernel/btf/vmlinux format raw | grep -c 'STRUCT .seq_file.')\"
+            $BPFTOOL btf dump file /sys/kernel/btf/vmlinux format raw | grep 'STRUCT .seq_file.' | head -5
+          " 2>&1 | tail -30
