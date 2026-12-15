@@ -72,7 +72,7 @@ jobs:
           mount -t securityfs securityfs /sys/kernel/security || true
           ulimit -l unlimited
           cd /root
-          printf 'rule r:\n  kill exec "sleep"\n  because "repro"\n' > p.yaml
+          printf 'version: 1\npolicy: |\n  rule r:\n    kill exec "sleep"\n    because "repro"\n' > p.yaml
           echo "=== default profile"
           /opt/ap/actplane --policy p.yaml run -- /bin/sleep 2 2>&1 | tail -15
           echo "DEFAULT_EXIT=${PIPESTATUS[0]}"
