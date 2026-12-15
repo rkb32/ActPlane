@@ -50,7 +50,7 @@ jobs:
 
       - name: Build the test binary
         run: |
-          bin=$(cargo test --locked -p ebpf-ifc-engine --lib --no-run --message-format=json \
+          bin=$(cargo test --locked -p ebpf-ifc-engine --lib --no-run --message-format=json-render-diagnostics \
             | grep -oE '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4)
           echo "test binary: $bin"
           sudo mkdir -p /opt/ap
